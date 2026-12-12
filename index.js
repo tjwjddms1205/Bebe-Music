@@ -12,10 +12,13 @@ const {
   createAudioPlayer,
   createAudioResource,
   AudioPlayerStatus,
-  NoSubscriberBehavior
+  NoSubscriberBehavior,
+  entersState,
+  VoiceConnectionStatus
 } = require('@discordjs/voice');
 
 const play = require('play-dl');
+const yts = require('yt-search');
 
 const client = new Client({
   intents: [
@@ -89,6 +92,8 @@ async function playNext(guildId) {
   const song = queue.songs.shift();
 
   try {
+    console.log('재생 시도:', song.title);
+
     const stream = await play.stream(song.url);
 
     const resource = createAudioResource(stream.stream, {
@@ -105,7 +110,7 @@ async function playNext(guildId) {
     console.error('재생 오류:', error);
 
     await queue.textChannel.send(
-      '노래 재생에 실패했어. 다른 링크로 시도해 줘.'
+      `❌ **${song.title}** 재생에 실패했어. 다음 곡으로 넘어갈게!`
     );
 
     playNext(guildId);
@@ -136,19 +141,28 @@ client.on('interactionCreate', async interaction => {
 
       if (play.yt_validate(query) === 'video') {
         url = query;
+
         const info = await play.video_basic_info(url);
         title = info.video_details.title;
-      } else {
-        const results = await play.search(query, {
-          limit: 1
-        });
 
-        if (!results.length) {
-          return interaction.editReply('검색 결과가 없어!');
+      } else {
+        console.log('유튜브 검색:', query);
+
+        const results = await yts(query);
+
+        console.log(
+          '검색 결과 개수:',
+          results.videos?.length || 0
+        );
+
+        if (!results.videos || results.videos.length === 0) {
+          return interaction.editReply(
+            '🔎 검색 결과가 없어! 다른 제목으로 검색해 줘.'
+          );
         }
 
-        url = results[0].url;
-        title = results[0].title;
+        url = results.videos[0].url;
+        title = results.videos[0].title;
       }
 
       let queue = queues.get(guildId);
@@ -157,7 +171,8 @@ client.on('interactionCreate', async interaction => {
         const connection = joinVoiceChannel({
           channelId: voiceChannel.id,
           guildId,
-          adapterCreator: guild.voiceAdapterCreator
+          adapterCreator: guild.voiceAdapterCreator,
+          selfDeaf: true
         });
 
         const player = createAudioPlayer({
@@ -178,6 +193,10 @@ client.on('interactionCreate', async interaction => {
 
         queues.set(guildId, queue);
 
+        connection.on('error', error => {
+          console.error('음성 연결 오류:', error);
+        });
+
         player.on(AudioPlayerStatus.Idle, () => {
           queue.playing = false;
           playNext(guildId);
@@ -188,6 +207,12 @@ client.on('interactionCreate', async interaction => {
           queue.playing = false;
           playNext(guildId);
         });
+
+        await entersState(
+          connection,
+          VoiceConnectionStatus.Ready,
+          20_000
+        );
       }
 
       queue.songs.push({ title, url });
@@ -197,10 +222,13 @@ client.on('interactionCreate', async interaction => {
         !queue.playing
       ) {
         queue.playing = true;
+
         await interaction.editReply(
           `🎶 **${title}** 재생을 시작할게!`
         );
+
         playNext(guildId);
+
       } else {
         await interaction.editReply(
           `📀 대기열에 추가했어: **${title}**`
@@ -208,9 +236,10 @@ client.on('interactionCreate', async interaction => {
       }
 
     } catch (error) {
-      console.error(error);
+      console.error('명령어 처리 오류:', error);
+
       await interaction.editReply(
-        '노래를 불러오지 못했어. 링크를 확인해 줘!'
+        '❌ 노래를 불러오지 못했어. 콘솔 로그를 확인해 줘!'
       );
     }
   }
