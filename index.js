@@ -78,7 +78,7 @@ client.once('clientReady', async () => {
   }
 });
 
-// 유튜브 검색 및 링크 확인
+// 유튜브 검색
 async function searchSong(query) {
   const isYouTubeUrl =
     /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\//i.test(query);
@@ -89,14 +89,13 @@ async function searchSong(query) {
     )?.[1];
 
     if (!videoId) {
-      throw new Error('올바른 YouTube 영상 링크가 아닙니다.');
+      throw new Error('올바른 YouTube 링크가 아닙니다.');
     }
 
     let title = 'YouTube 음악';
 
     try {
       const results = await yts(videoId);
-
       if (results.videos?.length > 0) {
         title = results.videos[0].title;
       }
@@ -114,7 +113,7 @@ async function searchSong(query) {
 
   const results = await yts(query);
 
-  if (!results.videos || results.videos.length === 0) {
+  if (!results.videos?.length) {
     throw new Error('검색 결과가 없습니다.');
   }
 
@@ -128,12 +127,13 @@ async function searchSong(query) {
 async function playNext(guildId) {
   const queue = queues.get(guildId);
 
-  if (!queue) return;
+  if (!queue || queue.processing) return;
 
   if (queue.songs.length === 0) {
     queue.playing = false;
+    queue.processing = false;
 
-    await queue.textChannel.send(
+    queue.textChannel.send(
       '🎵 대기열이 끝났어! 베베뮤직이 퇴장할게.'
     ).catch(() => {});
 
@@ -144,20 +144,21 @@ async function playNext(guildId) {
 
   const song = queue.songs.shift();
 
+  queue.processing = true;
+
   try {
     console.log('재생 시도:', song.title);
-    console.log('영상 주소:', song.url);
 
-    // YouTube 음원 스트림 요청
     const stream = await play.stream(song.url);
 
     const resource = createAudioResource(stream.stream, {
       inputType: stream.type
     });
 
-    queue.player.play(resource);
-
+    queue.processing = false;
     queue.playing = true;
+
+    queue.player.play(resource);
 
     await queue.textChannel.send(
       `🎵 지금 재생 중: **${song.title}**`
@@ -168,25 +169,13 @@ async function playNext(guildId) {
   } catch (error) {
     console.error('재생 오류:', error);
 
-    const message = String(error.message || error);
-
-    if (
-      message.includes('not a bot') ||
-      message.includes('Sign in') ||
-      message.includes('LOGIN_REQUIRED')
-    ) {
-      await queue.textChannel.send(
-        '❌ YouTube가 서버 접속을 차단했어. 인증 또는 서버 접근 설정을 확인해야 해.'
-      ).catch(() => {});
-    } else {
-      await queue.textChannel.send(
-        `❌ **${song.title}** 재생에 실패했어. 다음 곡으로 넘어갈게!`
-      ).catch(() => {});
-    }
-
+    queue.processing = false;
     queue.playing = false;
 
-    // 다음 곡으로 이동
+    await queue.textChannel.send(
+      `❌ **${song.title}** 재생 실패! 다음 곡으로 넘어갈게.`
+    ).catch(() => {});
+
     setImmediate(() => playNext(guildId));
   }
 }
@@ -238,17 +227,29 @@ client.on('interactionCreate', async interaction => {
           player,
           songs: [],
           textChannel: interaction.channel,
-          playing: false
+          playing: false,
+          processing: false
         };
 
         queues.set(guildId, queue);
+
+        // 음성 연결 상태 확인
+        connection.on('stateChange', (oldState, newState) => {
+          console.log(
+            `[음성 상태 변경] ${oldState.status} → ${newState.status}`
+          );
+        });
 
         connection.on('error', error => {
           console.error('음성 연결 오류:', error);
         });
 
         player.on(AudioPlayerStatus.Idle, () => {
+          console.log('플레이어 대기 상태');
+
           if (!queues.has(guildId)) return;
+
+          if (queue.processing) return;
 
           queue.playing = false;
           playNext(guildId);
@@ -260,27 +261,44 @@ client.on('interactionCreate', async interaction => {
           if (!queues.has(guildId)) return;
 
           queue.playing = false;
+          queue.processing = false;
+
           playNext(guildId);
         });
 
+        // 음성 연결 대기 및 원본 오류 출력
         try {
+          console.log('음성 연결 대기 시작');
+          console.log('현재 연결 상태:', connection.state.status);
+
           await entersState(
             connection,
             VoiceConnectionStatus.Ready,
             20_000
           );
+
+          console.log('음성 연결 성공!');
+
         } catch (error) {
+          console.error('음성 연결 원본 오류:', error);
+          console.error('현재 음성 상태:', connection.state.status);
+
           queues.delete(guildId);
           connection.destroy();
-          throw new Error('음성 채널 연결에 실패했어.');
+
+          throw new Error(
+            `음성 연결 실패: ${error.message || error}`
+          );
         }
       }
 
       queue.songs.push(song);
 
-      if (!queue.playing) {
-        queue.playing = true;
-
+      if (
+        !queue.playing &&
+        !queue.processing &&
+        queue.player.state.status === AudioPlayerStatus.Idle
+      ) {
         await interaction.editReply(
           `🎶 **${song.title}** 재생을 준비할게!`
         );
@@ -303,11 +321,10 @@ client.on('interactionCreate', async interaction => {
       }
 
       queue.player.pause();
-
       interaction.reply('⏸️ 일시정지했어!');
     }
 
-    // 다시 재생
+    // 다시재생
     else if (commandName === '다시재생') {
       const queue = queues.get(guildId);
 
@@ -316,7 +333,6 @@ client.on('interactionCreate', async interaction => {
       }
 
       queue.player.unpause();
-
       interaction.reply('▶️ 다시 재생할게!');
     }
 
@@ -333,7 +349,6 @@ client.on('interactionCreate', async interaction => {
       }
 
       queue.player.stop();
-
       interaction.reply('⏭️ 다음 노래로 넘어갈게!');
     }
 
@@ -357,9 +372,8 @@ client.on('interactionCreate', async interaction => {
       const queue = queues.get(guildId);
 
       if (queue) {
-        queue.songs = [];
         queues.delete(guildId);
-
+        queue.songs = [];
         queue.player.stop();
         queue.connection.destroy();
       }
@@ -370,8 +384,7 @@ client.on('interactionCreate', async interaction => {
   } catch (error) {
     console.error('명령어 처리 오류:', error);
 
-    const message =
-      '❌ 노래를 불러오지 못했어. 콘솔 로그를 확인해 줘!';
+    const message = '❌ 명령어 처리 중 오류가 발생했어. 콘솔 로그를 확인해 줘!';
 
     if (interaction.deferred) {
       await interaction.editReply(message).catch(() => {});
