@@ -4,63 +4,106 @@ const {
   GatewayIntentBits,
   REST,
   Routes,
-  SlashCommandBuilder
+  SlashCommandBuilder,
+  EmbedBuilder,
+  ActionRowBuilder,
+  StringSelectMenuBuilder
 } = require('discord.js');
 
-const {
-  joinVoiceChannel,
-  createAudioPlayer,
-  createAudioResource,
-  AudioPlayerStatus,
-  NoSubscriberBehavior,
-  entersState,
-  VoiceConnectionStatus
-} = require('@discordjs/voice');
-
-const play = require('play-dl');
-const yts = require('yt-search');
+require('dotenv').config();
 
 const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildVoiceStates
-  ]
+  intents: [GatewayIntentBits.Guilds]
 });
 
+// 서버별 대기열
 const queues = new Map();
 
+// 명령어 6개
 const commands = [
   new SlashCommandBuilder()
     .setName('재생')
-    .setDescription('노래를 재생합니다')
+    .setDescription('유튜브에서 노래를 검색합니다')
     .addStringOption(option =>
       option.setName('노래')
-        .setDescription('노래 제목 또는 YouTube 링크')
+        .setDescription('노래 제목 또는 가수')
         .setRequired(true)
     ),
 
   new SlashCommandBuilder()
     .setName('일시정지')
-    .setDescription('노래를 일시정지합니다'),
+    .setDescription('유튜브 재생 일시정지 안내'),
 
   new SlashCommandBuilder()
     .setName('다시재생')
-    .setDescription('노래를 다시 재생합니다'),
+    .setDescription('유튜브 링크 다시 확인'),
 
   new SlashCommandBuilder()
     .setName('스킵')
-    .setDescription('다음 노래로 넘어갑니다'),
+    .setDescription('대기열 첫 번째 노래를 넘깁니다'),
 
   new SlashCommandBuilder()
     .setName('대기열')
-    .setDescription('대기 중인 노래를 확인합니다'),
+    .setDescription('베베뮤직 대기열을 확인합니다'),
 
   new SlashCommandBuilder()
     .setName('정지')
-    .setDescription('노래를 멈추고 음성 채널에서 나갑니다')
+    .setDescription('대기열을 모두 삭제합니다')
 ].map(command => command.toJSON());
 
-client.once('clientReady', async () => {
+// 유튜브 공식 API 검색
+async function searchYouTube(query) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+
+  if (!apiKey) {
+    throw new Error('YOUTUBE_API_KEY가 설정되지 않았습니다.');
+  }
+
+  const params = new URLSearchParams({
+    part: 'snippet',
+    q: query,
+    type: 'video',
+    maxResults: '5',
+    regionCode: 'KR',
+    relevanceLanguage: 'ko',
+    key: apiKey
+  });
+
+  const response = await fetch(
+    `https://www.googleapis.com/youtube/v3/search?${params}`
+  );
+
+  const data = await response.json();
+
+  if (!response.ok) {
+    console.error('YouTube API 오류:', data);
+
+    const reason = data.error?.errors?.[0]?.reason;
+
+    if (reason === 'quotaExceeded') {
+      throw new Error('오늘 유튜브 검색 사용량을 초과했습니다.');
+    }
+
+    if (reason === 'keyInvalid') {
+      throw new Error('유튜브 API 키가 올바르지 않습니다.');
+    }
+
+    throw new Error(
+      data.error?.message || '유튜브 검색에 실패했습니다.'
+    );
+  }
+
+  return (data.items || []).map(item => ({
+    id: item.id.videoId,
+    title: item.snippet.title,
+    channel: item.snippet.channelTitle,
+    thumbnail: item.snippet.thumbnails?.medium?.url,
+    url: `https://www.youtube.com/watch?v=${item.id.videoId}`
+  }));
+}
+
+// 봇 시작
+client.once('ready', async () => {
   console.log(`${client.user.tag} 온라인!`);
 
   const rest = new REST({ version: '10' })
@@ -72,329 +115,198 @@ client.once('clientReady', async () => {
       { body: commands }
     );
 
-    console.log('음악 명령어 6개 등록 완료!');
+    console.log('베베뮤직 명령어 6개 등록 완료!');
+    console.log('유튜브 검색 시스템 준비 완료!');
   } catch (error) {
-    console.error('명령어 등록 실패:', error);
+    console.error('명령어 등록 오류:', error);
   }
 });
-
-// 유튜브 검색
-async function searchSong(query) {
-  const isYouTubeUrl =
-    /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\//i.test(query);
-
-  if (isYouTubeUrl) {
-    const videoId = query.match(
-      /(?:v=|youtu\.be\/|shorts\/)([a-zA-Z0-9_-]{11})/
-    )?.[1];
-
-    if (!videoId) {
-      throw new Error('올바른 YouTube 링크가 아닙니다.');
-    }
-
-    let title = 'YouTube 음악';
-
-    try {
-      const results = await yts(videoId);
-      if (results.videos?.length > 0) {
-        title = results.videos[0].title;
-      }
-    } catch (error) {
-      console.log('영상 제목 조회 실패:', error.message);
-    }
-
-    return {
-      title,
-      url: `https://www.youtube.com/watch?v=${videoId}`
-    };
-  }
-
-  console.log('유튜브 검색:', query);
-
-  const results = await yts(query);
-
-  if (!results.videos?.length) {
-    throw new Error('검색 결과가 없습니다.');
-  }
-
-  return {
-    title: results.videos[0].title,
-    url: results.videos[0].url
-  };
-}
-
-// 다음 곡 재생
-async function playNext(guildId) {
-  const queue = queues.get(guildId);
-
-  if (!queue || queue.processing) return;
-
-  if (queue.songs.length === 0) {
-    queue.playing = false;
-    queue.processing = false;
-
-    queue.textChannel.send(
-      '🎵 대기열이 끝났어! 베베뮤직이 퇴장할게.'
-    ).catch(() => {});
-
-    queue.connection.destroy();
-    queues.delete(guildId);
-    return;
-  }
-
-  const song = queue.songs.shift();
-
-  queue.processing = true;
-
-  try {
-    console.log('재생 시도:', song.title);
-
-    const stream = await play.stream(song.url);
-
-    const resource = createAudioResource(stream.stream, {
-      inputType: stream.type
-    });
-
-    queue.processing = false;
-    queue.playing = true;
-
-    queue.player.play(resource);
-
-    await queue.textChannel.send(
-      `🎵 지금 재생 중: **${song.title}**`
-    );
-
-    console.log('재생 성공:', song.title);
-
-  } catch (error) {
-    console.error('재생 오류:', error);
-
-    queue.processing = false;
-    queue.playing = false;
-
-    await queue.textChannel.send(
-      `❌ **${song.title}** 재생 실패! 다음 곡으로 넘어갈게.`
-    ).catch(() => {});
-
-    setImmediate(() => playNext(guildId));
-  }
-}
 
 // 명령어 처리
 client.on('interactionCreate', async interaction => {
+
+  // 검색 결과 선택 메뉴
+  if (interaction.isStringSelectMenu()) {
+    if (!interaction.customId.startsWith('bebe_select_')) return;
+
+    const ownerId = interaction.customId.replace('bebe_select_', '');
+
+    if (interaction.user.id !== ownerId) {
+      return interaction.reply({
+        content: '이 검색 메뉴는 명령어를 실행한 사람만 사용할 수 있어!',
+        ephemeral: true
+      });
+    }
+
+    const selectedIndex = Number(interaction.values[0]);
+    const results = interaction.message.embeds[0];
+
+    // 검색 결과는 별도 임시 저장소에서 가져옴
+    const saved = searchSessions.get(interaction.customId);
+
+    if (!saved || !saved[selectedIndex]) {
+      return interaction.reply({
+        content: '검색 결과가 만료됐어. 다시 검색해 줘!',
+        ephemeral: true
+      });
+    }
+
+    const song = saved[selectedIndex];
+
+    if (!queues.has(interaction.guildId)) {
+      queues.set(interaction.guildId, []);
+    }
+
+    const queue = queues.get(interaction.guildId);
+    queue.push(song);
+
+    await interaction.update({
+      content: `🎵 대기열에 추가했어!\n**${song.title}**\n${song.url}`,
+      embeds: [],
+      components: []
+    });
+
+    console.log('대기열 추가:', song.title);
+    return;
+  }
+
   if (!interaction.isChatInputCommand()) return;
 
-  const { commandName, guildId, guild } = interaction;
+  const { commandName, guildId } = interaction;
 
-  try {
+  // 노래 검색
+  if (commandName === '재생') {
+    const query = interaction.options.getString('노래');
 
-    // 재생
-    if (commandName === '재생') {
-      const query = interaction.options.getString('노래');
-      const voiceChannel = interaction.member.voice.channel;
+    await interaction.deferReply();
 
-      if (!voiceChannel) {
-        return interaction.reply({
-          content: '먼저 음성 채널에 들어가 줘!',
-          ephemeral: true
-        });
+    try {
+      const results = await searchYouTube(query);
+
+      if (results.length === 0) {
+        return interaction.editReply('🔎 검색 결과가 없어!');
       }
 
-      await interaction.deferReply();
-
-      const song = await searchSong(query);
-
-      let queue = queues.get(guildId);
-
-      if (!queue) {
-        const connection = joinVoiceChannel({
-          channelId: voiceChannel.id,
-          guildId,
-          adapterCreator: guild.voiceAdapterCreator,
-          selfDeaf: true
+      const embed = new EmbedBuilder()
+        .setColor(0xFF0033)
+        .setTitle('🎵 Bebe Music - YouTube 검색 결과')
+        .setDescription(
+          results.map((song, i) =>
+            `**${i + 1}. ${song.title}**\n` +
+            `채널: ${song.channel}\n` +
+            `[▶ 유튜브에서 보기](${song.url})`
+          ).join('\n\n')
+        )
+        .setFooter({
+          text: '원하는 노래를 아래 메뉴에서 선택해 줘!'
         });
 
-        const player = createAudioPlayer({
-          behaviors: {
-            noSubscriber: NoSubscriberBehavior.Pause
-          }
-        });
-
-        connection.subscribe(player);
-
-        queue = {
-          connection,
-          player,
-          songs: [],
-          textChannel: interaction.channel,
-          playing: false,
-          processing: false
-        };
-
-        queues.set(guildId, queue);
-
-        // 음성 연결 상태 확인
-        connection.on('stateChange', (oldState, newState) => {
-          console.log(
-            `[음성 상태 변경] ${oldState.status} → ${newState.status}`
-          );
-        });
-
-        connection.on('error', error => {
-          console.error('음성 연결 오류:', error);
-        });
-
-        player.on(AudioPlayerStatus.Idle, () => {
-          console.log('플레이어 대기 상태');
-
-          if (!queues.has(guildId)) return;
-
-          if (queue.processing) return;
-
-          queue.playing = false;
-          playNext(guildId);
-        });
-
-        player.on('error', error => {
-          console.error('플레이어 오류:', error);
-
-          if (!queues.has(guildId)) return;
-
-          queue.playing = false;
-          queue.processing = false;
-
-          playNext(guildId);
-        });
-
-        // 음성 연결 대기 및 원본 오류 출력
-        try {
-          console.log('음성 연결 대기 시작');
-          console.log('현재 연결 상태:', connection.state.status);
-
-          await entersState(
-            connection,
-            VoiceConnectionStatus.Ready,
-            20_000
-          );
-
-          console.log('음성 연결 성공!');
-
-        } catch (error) {
-          console.error('음성 연결 원본 오류:', error);
-          console.error('현재 음성 상태:', connection.state.status);
-
-          queues.delete(guildId);
-          connection.destroy();
-
-          throw new Error(
-            `음성 연결 실패: ${error.message || error}`
-          );
-        }
-      }
-
-      queue.songs.push(song);
-
-      if (
-        !queue.playing &&
-        !queue.processing &&
-        queue.player.state.status === AudioPlayerStatus.Idle
-      ) {
-        await interaction.editReply(
-          `🎶 **${song.title}** 재생을 준비할게!`
+      const menu = new StringSelectMenuBuilder()
+        .setCustomId(`bebe_select_${interaction.user.id}`)
+        .setPlaceholder('재생 목록에 추가할 노래 선택')
+        .addOptions(
+          results.map((song, i) => ({
+            label: song.title.substring(0, 100),
+            description: song.channel.substring(0, 100),
+            value: String(i)
+          }))
         );
 
-        playNext(guildId);
+      const row = new ActionRowBuilder()
+        .addComponents(menu);
 
-      } else {
-        await interaction.editReply(
-          `📀 대기열에 추가했어: **${song.title}**`
-        );
-      }
+      searchSessions.set(
+        `bebe_select_${interaction.user.id}`,
+        results
+      );
+
+      await interaction.editReply({
+        embeds: [embed],
+        components: [row]
+      });
+
+    } catch (error) {
+      console.error('검색 오류:', error);
+
+      await interaction.editReply(
+        `❌ ${error.message}`
+      );
+    }
+  }
+
+  // 대기열 확인
+  if (commandName === '대기열') {
+    const queue = queues.get(guildId) || [];
+
+    if (queue.length === 0) {
+      return interaction.reply('📀 대기 중인 노래가 없어!');
     }
 
-    // 일시정지
-    else if (commandName === '일시정지') {
-      const queue = queues.get(guildId);
+    const list = queue.slice(0, 20)
+      .map((song, i) =>
+        `${i + 1}. [${song.title}](${song.url})`
+      )
+      .join('\n');
 
-      if (!queue) {
-        return interaction.reply('재생 중인 노래가 없어!');
-      }
+    return interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0xFF0033)
+          .setTitle('📀 Bebe Music 대기열')
+          .setDescription(list)
+          .setFooter({
+            text: `총 ${queue.length}곡`
+          })
+      ]
+    });
+  }
 
-      queue.player.pause();
-      interaction.reply('⏸️ 일시정지했어!');
+  // 다음 곡으로 넘기기
+  if (commandName === '스킵') {
+    const queue = queues.get(guildId);
+
+    if (!queue || queue.length === 0) {
+      return interaction.reply('대기열이 비어 있어!');
     }
 
-    // 다시재생
-    else if (commandName === '다시재생') {
-      const queue = queues.get(guildId);
+    const skipped = queue.shift();
 
-      if (!queue) {
-        return interaction.reply('재생 중인 노래가 없어!');
-      }
+    return interaction.reply(
+      `⏭️ 대기열에서 제거했어!\n**${skipped.title}**`
+    );
+  }
 
-      queue.player.unpause();
-      interaction.reply('▶️ 다시 재생할게!');
+  // 전체 대기열 삭제
+  if (commandName === '정지') {
+    queues.set(guildId, []);
+
+    return interaction.reply(
+      '⏹️ 베베뮤직 대기열을 모두 비웠어!'
+    );
+  }
+
+  // 외부 유튜브 플레이어 안내
+  if (commandName === '일시정지') {
+    return interaction.reply(
+      '⏸️ 유튜브 링크를 열어 재생 중이라면 유튜브 플레이어에서 직접 일시정지해 줘!'
+    );
+  }
+
+  if (commandName === '다시재생') {
+    const queue = queues.get(guildId) || [];
+
+    if (queue.length === 0) {
+      return interaction.reply('대기열이 비어 있어!');
     }
 
-    // 스킵
-    else if (commandName === '스킵') {
-      const queue = queues.get(guildId);
-
-      if (!queue) {
-        return interaction.reply('재생 중인 노래가 없어!');
-      }
-
-      if (queue.player.state.status === AudioPlayerStatus.Idle) {
-        return interaction.reply('현재 재생 중인 노래가 없어!');
-      }
-
-      queue.player.stop();
-      interaction.reply('⏭️ 다음 노래로 넘어갈게!');
-    }
-
-    // 대기열
-    else if (commandName === '대기열') {
-      const queue = queues.get(guildId);
-
-      if (!queue || queue.songs.length === 0) {
-        return interaction.reply('대기 중인 노래가 없어!');
-      }
-
-      const list = queue.songs
-        .map((song, i) => `${i + 1}. ${song.title}`)
-        .join('\n');
-
-      interaction.reply(`📀 **대기열**\n${list}`);
-    }
-
-    // 정지
-    else if (commandName === '정지') {
-      const queue = queues.get(guildId);
-
-      if (queue) {
-        queues.delete(guildId);
-        queue.songs = [];
-        queue.player.stop();
-        queue.connection.destroy();
-      }
-
-      interaction.reply('⏹️ 베베뮤직 퇴장 완료!');
-    }
-
-  } catch (error) {
-    console.error('명령어 처리 오류:', error);
-
-    const message = '❌ 명령어 처리 중 오류가 발생했어. 콘솔 로그를 확인해 줘!';
-
-    if (interaction.deferred) {
-      await interaction.editReply(message).catch(() => {});
-    } else if (!interaction.replied) {
-      await interaction.reply({
-        content: message,
-        ephemeral: true
-      }).catch(() => {});
-    }
+    return interaction.reply(
+      `▶️ 유튜브에서 다시 열어 줘!\n${queue[0].url}`
+    );
   }
 });
 
+// 검색 결과 임시 저장소
+const searchSessions = new Map();
+
+// 로그인
 client.login(process.env.DISCORD_TOKEN);
