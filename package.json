@@ -1,8 +1,8 @@
 
 {
   "name": "bebe-music",
-  "version": "1.0.0",
-  "description": "Bebe Music Discord Bot",
+  "version": "2.0.0",
+  "description": "Bebe Music YouTube Search Bot",
   "main": "index.js",
   "scripts": {
     "start": "node index.js"
@@ -12,11 +12,6 @@
   },
   "dependencies": {
     "discord.js": "^14.16.3",
-    "@discordjs/voice": "^0.19.2",
-    "dotenv": "^16.4.5",
-    "play-dl": "^1.9.7",
-    "yt-search": "^2.13.1",
-    "libsodium-wrappers": "^0.7.15",
-    "ffmpeg-static": "^5.2.0"
+    "dotenv": "^16.4.5"
   }
 }
