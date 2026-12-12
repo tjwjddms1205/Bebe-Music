@@ -7,9 +7,12 @@
   "scripts": {
     "start": "node index.js"
   },
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "dependencies": {
     "discord.js": "^14.16.3",
-    "@discordjs/voice": "^0.17.0",
+    "@discordjs/voice": "^0.19.2",
     "dotenv": "^16.4.5",
     "play-dl": "^1.9.7",
     "yt-search": "^2.13.1",
